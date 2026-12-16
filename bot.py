@@ -273,6 +273,58 @@ async def get_daily_totals(user_id: int, days: int = 14) -> List[dict]:
     return [{"day": k, **v} for k, v in sorted(data.items())]
 
 
+async def get_recent_transactions(user_id: int, limit: int = 15) -> list:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """
+            SELECT id, type, amount, category, description, created_at
+            FROM transactions
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (user_id, limit)
+        )
+        return await cursor.fetchall()
+
+
+async def get_transaction_by_id(user_id: int, tx_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM transactions WHERE id = ? AND user_id = ?",
+            (tx_id, user_id)
+        )
+        return await cursor.fetchone()
+
+
+async def update_transaction(user_id: int, tx_id: int, amount: float = None, category: str = None, description: str = None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        tx = await get_transaction_by_id(user_id, tx_id)
+        if not tx:
+            return False
+        new_amount = amount if amount is not None else tx["amount"]
+        new_category = category if category is not None else tx["category"]
+        new_description = description if description is not None else (tx["description"] or "")
+        await db.execute(
+            "UPDATE transactions SET amount = ?, category = ?, description = ? WHERE id = ? AND user_id = ?",
+            (new_amount, new_category, new_description, tx_id, user_id)
+        )
+        await db.commit()
+        return True
+
+
+async def delete_transaction(user_id: int, tx_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM transactions WHERE id = ? AND user_id = ?",
+            (tx_id, user_id)
+        )
+        await db.commit()
+        return cursor.rowcount > 0
+
+
 async def add_fixed_payment(user_id: int, name: str, amount: float, day: int):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -501,6 +553,12 @@ class EditFixed(StatesGroup):
     waiting_for_value = State()
 
 
+class EditTransaction(StatesGroup):
+    waiting_for_field = State()
+    waiting_for_value = State()
+    waiting_for_category = State()
+
+
 class ManageCategory(StatesGroup):
     waiting_for_type = State()
     waiting_for_name = State()
@@ -517,12 +575,18 @@ def main_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="➕ Доход"), KeyboardButton(text="➖ Расход")],
             [KeyboardButton(text="📊 Сегодня"), KeyboardButton(text="📅 Месяц")],
-            [KeyboardButton(text="📈 Графики"), KeyboardButton(text="📌 Платежи")],
-            [KeyboardButton(text="🏷 Категории"), KeyboardButton(text="⏰ Напоминание")],
-            [KeyboardButton(text="❓ Помощь")]
+            [KeyboardButton(text="📋 История"), KeyboardButton(text="📈 Графики")],
+            [KeyboardButton(text="📌 Платежи"), KeyboardButton(text="🏷 Категории")],
+            [KeyboardButton(text="⏰ Напоминание"), KeyboardButton(text="❓ Помощь")]
         ],
         resize_keyboard=True
     )
+
+
+def back_keyboard(callback_data: str = "back_main") -> "InlineKeyboardMarkup":
+    builder = InlineKeyboardBuilder()
+    builder.button(text="◀️ Назад", callback_data=callback_data)
+    return builder.as_markup()
 
 
 def categories_keyboard(categories: List[str]) -> "InlineKeyboardMarkup":
@@ -567,6 +631,7 @@ async def cmd_help(message: Message):
         "<b>Отчёты</b>\n"
         "• «📊 Сегодня» — итог дня\n"
         "• «📅 Месяц» — итог месяца\n"
+        "• «📋 История» — последние записи, редактирование и удаление\n"
         "• «📈 Графики» — круговая + столбчатая диаграммы\n\n"
         "<b>Обязательные платежи</b>\n"
         "• «📌 Платежи» — добавить / редактировать / отметить / удалить\n"
@@ -691,6 +756,193 @@ async def cmd_month(message: Message):
     await message.answer(text, parse_mode="HTML")
 
 
+# ---------- История и редактирование транзакций ----------
+@router.message(F.text == "📋 История")
+@router.message(Command("history"))
+async def cmd_history(message: Message):
+    txs = await get_recent_transactions(message.from_user.id, limit=12)
+    if not txs:
+        await message.answer("Пока нет ни одной записи.", reply_markup=main_keyboard())
+        return
+
+    text = "<b>📋 Последние записи:</b>\n\n"
+    builder = InlineKeyboardBuilder()
+    for tx in txs:
+        emoji = "🟢" if tx["type"] == "income" else "🔴"
+        sign = "+" if tx["type"] == "income" else "−"
+        date_str = tx["created_at"][:10] if tx["created_at"] else ""
+        desc = f" — {tx['description']}" if tx["description"] else ""
+        line = f"{emoji} {sign}{tx['amount']:,.0f} ₽ · {tx['category']}{desc} ({date_str})"
+        text += line + "\n"
+        builder.button(
+            text=f"{emoji} {sign}{tx['amount']:,.0f} · {tx['category']}",
+            callback_data=f"tx:{tx['id']}"
+        )
+    builder.adjust(1)
+    builder.button(text="◀️ Назад", callback_data="back_main")
+    await message.answer(text, parse_mode="HTML", reply_markup=builder.as_markup())
+
+
+@router.callback_query(F.data == "back_main")
+async def back_to_main(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("Главное меню:", reply_markup=main_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("tx:"))
+async def show_transaction_actions(callback: CallbackQuery):
+    tx_id = int(callback.data.split(":")[1])
+    tx = await get_transaction_by_id(callback.from_user.id, tx_id)
+    if not tx:
+        await callback.answer("Запись не найдена", show_alert=True)
+        return
+
+    emoji = "🟢" if tx["type"] == "income" else "🔴"
+    type_text = "Доход" if tx["type"] == "income" else "Расход"
+    text = (
+        f"{emoji} <b>{type_text}</b>\n\n"
+        f"Сумма: <b>{tx['amount']:,.2f} ₽</b>\n"
+        f"Категория: {tx['category']}\n"
+        f"Описание: {tx['description'] or '—'}\n"
+        f"Дата: {tx['created_at'][:16].replace('T', ' ') if tx['created_at'] else '—'}"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✏️ Редактировать", callback_data=f"edittx:{tx_id}")
+    builder.button(text="🗑 Удалить", callback_data=f"deltx:{tx_id}")
+    builder.button(text="◀️ Назад к истории", callback_data="back_history")
+    builder.adjust(1)
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "back_history")
+async def back_to_history(callback: CallbackQuery):
+    # Просто вызываем ту же логику, что и /history
+    txs = await get_recent_transactions(callback.from_user.id, limit=12)
+    if not txs:
+        await callback.message.edit_text("Пока нет ни одной записи.")
+        await callback.answer()
+        return
+
+    text = "<b>📋 Последние записи:</b>\n\n"
+    builder = InlineKeyboardBuilder()
+    for tx in txs:
+        emoji = "🟢" if tx["type"] == "income" else "🔴"
+        sign = "+" if tx["type"] == "income" else "−"
+        date_str = tx["created_at"][:10] if tx["created_at"] else ""
+        desc = f" — {tx['description']}" if tx["description"] else ""
+        text += f"{emoji} {sign}{tx['amount']:,.0f} ₽ · {tx['category']}{desc} ({date_str})\n"
+        builder.button(
+            text=f"{emoji} {sign}{tx['amount']:,.0f} · {tx['category']}",
+            callback_data=f"tx:{tx['id']}"
+        )
+    builder.adjust(1)
+    builder.button(text="◀️ Назад", callback_data="back_main")
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("deltx:"))
+async def process_delete_tx(callback: CallbackQuery):
+    tx_id = int(callback.data.split(":")[1])
+    success = await delete_transaction(callback.from_user.id, tx_id)
+    if success:
+        await callback.message.edit_text("🗑 Запись удалена.")
+    else:
+        await callback.answer("Не удалось удалить", show_alert=True)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("edittx:"))
+async def start_edit_tx(callback: CallbackQuery, state: FSMContext):
+    tx_id = int(callback.data.split(":")[1])
+    tx = await get_transaction_by_id(callback.from_user.id, tx_id)
+    if not tx:
+        await callback.answer("Запись не найдена", show_alert=True)
+        return
+
+    await state.update_data(edit_tx_id=tx_id, edit_tx_type=tx["type"])
+    await state.set_state(EditTransaction.waiting_for_field)
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="💰 Сумма", callback_data="edittxfield:amount")
+    builder.button(text="🏷 Категория", callback_data="edittxfield:category")
+    builder.button(text="📝 Описание", callback_data="edittxfield:description")
+    builder.button(text="◀️ Назад", callback_data=f"tx:{tx_id}")
+    builder.adjust(1)
+
+    await callback.message.edit_text(
+        f"Что изменить в записи?\n"
+        f"Сейчас: <b>{tx['amount']:,.2f} ₽</b> · {tx['category']}",
+        parse_mode="HTML",
+        reply_markup=builder.as_markup()
+    )
+    await callback.answer()
+
+
+@router.callback_query(EditTransaction.waiting_for_field, F.data.startswith("edittxfield:"))
+async def process_edit_tx_field(callback: CallbackQuery, state: FSMContext):
+    field = callback.data.split(":")[1]
+    await state.update_data(edit_tx_field=field)
+
+    if field == "category":
+        data = await state.get_data()
+        cats = await get_categories(callback.from_user.id, data["edit_tx_type"])
+        if not cats:
+            await callback.answer("Нет категорий", show_alert=True)
+            return
+        await state.set_state(EditTransaction.waiting_for_category)
+        builder = InlineKeyboardBuilder()
+        for cat in cats:
+            builder.button(text=cat, callback_data=f"edittxcat:{cat}")
+        builder.adjust(2)
+        builder.button(text="◀️ Назад", callback_data=f"edittx:{data['edit_tx_id']}")
+        await callback.message.edit_text("Выбери новую категорию:", reply_markup=builder.as_markup())
+        await callback.answer()
+        return
+
+    await state.set_state(EditTransaction.waiting_for_value)
+    prompts = {
+        "amount": "Введи новую сумму:",
+        "description": "Введи новое описание (или «-» чтобы очистить):"
+    }
+    await callback.message.answer(prompts.get(field, "Введи новое значение:"))
+    await callback.answer()
+
+
+@router.callback_query(EditTransaction.waiting_for_category, F.data.startswith("edittxcat:"))
+async def process_edit_tx_category(callback: CallbackQuery, state: FSMContext):
+    category = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    await update_transaction(callback.from_user.id, data["edit_tx_id"], category=category)
+    await state.clear()
+    await callback.message.edit_text(f"✅ Категория изменена на «{category}»")
+    await callback.answer()
+
+
+@router.message(EditTransaction.waiting_for_value)
+async def process_edit_tx_value(message: Message, state: FSMContext):
+    data = await state.get_data()
+    field = data["edit_tx_field"]
+    tx_id = data["edit_tx_id"]
+
+    try:
+        if field == "amount":
+            amount = float(message.text.replace(",", ".").replace(" ", ""))
+            if amount <= 0:
+                raise ValueError
+            await update_transaction(message.from_user.id, tx_id, amount=amount)
+            await message.answer(f"✅ Сумма изменена на {amount:,.2f} ₽", reply_markup=main_keyboard())
+        elif field == "description":
+            desc = "" if message.text.strip() == "-" else message.text.strip()
+            await update_transaction(message.from_user.id, tx_id, description=desc)
+            await message.answer("✅ Описание обновлено", reply_markup=main_keyboard())
+        await state.clear()
+    except ValueError:
+        await message.answer("⚠️ Введи корректную положительную сумму")
+
+
 # ---------- Графики ----------
 @router.message(F.text == "📈 Графики")
 @router.message(Command("charts"))
@@ -730,6 +982,7 @@ async def cmd_fixed(message: Message):
         builder.button(text="✅ Отметить оплаченным", callback_data="mark_paid")
         builder.button(text="💰 Остаток", callback_data="show_remaining")
         builder.button(text="🗑 Удалить", callback_data="delete_fixed")
+    builder.button(text="◀️ Назад", callback_data="back_main")
     builder.adjust(1)
     
     await message.answer(text, parse_mode="HTML", reply_markup=builder.as_markup())
@@ -992,6 +1245,7 @@ async def cmd_categories(message: Message):
     builder = InlineKeyboardBuilder()
     builder.button(text="➕ Добавить категорию", callback_data="add_cat")
     builder.button(text="🗑 Удалить категорию", callback_data="del_cat")
+    builder.button(text="◀️ Назад", callback_data="back_main")
     builder.adjust(1)
     
     await message.answer(text, parse_mode="HTML", reply_markup=builder.as_markup())
@@ -1094,6 +1348,7 @@ async def cmd_reminder(message: Message):
         builder.button(text="🔇 Выключить", callback_data="toggle_rem:0")
     else:
         builder.button(text="🔔 Включить", callback_data="toggle_rem:1")
+    builder.button(text="◀️ Назад", callback_data="back_main")
     builder.adjust(1)
     
     await message.answer(text, parse_mode="HTML", reply_markup=builder.as_markup())
