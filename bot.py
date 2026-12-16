@@ -589,11 +589,21 @@ def back_keyboard(callback_data: str = "back_main") -> "InlineKeyboardMarkup":
     return builder.as_markup()
 
 
-def categories_keyboard(categories: List[str]) -> "InlineKeyboardMarkup":
+def cancel_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="❌ Отмена")]],
+        resize_keyboard=True
+    )
+
+
+def categories_keyboard(categories: List[str], with_cancel: bool = True) -> "InlineKeyboardMarkup":
     builder = InlineKeyboardBuilder()
     for cat in categories:
         builder.button(text=cat, callback_data=f"cat:{cat}")
     builder.adjust(2)
+    if with_cancel:
+        builder.button(text="❌ Отмена", callback_data="cancel_action")
+        builder.adjust(2)
     return builder.as_markup()
 
 
@@ -644,6 +654,25 @@ async def cmd_help(message: Message):
     await message.answer(text, parse_mode="HTML")
 
 
+# ---------- Отмена любого действия ----------
+@router.message(F.text.in_(["❌ Отмена", "Отмена", "отмена"]))
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext):
+    current = await state.get_state()
+    if current is None:
+        await message.answer("Нечего отменять.", reply_markup=main_keyboard())
+        return
+    await state.clear()
+    await message.answer("❌ Действие отменено.", reply_markup=main_keyboard())
+
+
+@router.callback_query(F.data == "cancel_action")
+async def cancel_action_callback(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.answer("❌ Действие отменено.", reply_markup=main_keyboard())
+    await callback.answer()
+
+
 # ---------- Добавление транзакции ----------
 @router.message(F.text.in_(["➕ Доход", "➖ Расход"]))
 async def start_add_transaction(message: Message, state: FSMContext):
@@ -651,19 +680,28 @@ async def start_add_transaction(message: Message, state: FSMContext):
     await state.set_state(AddTransaction.waiting_for_amount)
     await state.update_data(type=type_)
     await message.answer(
-        f"Введи сумму {'дохода' if type_ == 'income' else 'расхода'} (например: 1500 или 1500.50):",
-        reply_markup=ReplyKeyboardRemove()
+        f"Введи сумму {'дохода' if type_ == 'income' else 'расхода'} (например: 1500 или 1500.50):\n\n"
+        f"Или нажми «❌ Отмена», чтобы выйти.",
+        reply_markup=cancel_keyboard()
     )
 
 
 @router.message(AddTransaction.waiting_for_amount)
 async def process_amount(message: Message, state: FSMContext):
+    if message.text and message.text.strip().lower() in ("❌ отмена", "отмена"):
+        await state.clear()
+        await message.answer("❌ Действие отменено.", reply_markup=main_keyboard())
+        return
     try:
         amount = float(message.text.replace(",", ".").replace(" ", ""))
         if amount <= 0:
             raise ValueError
     except ValueError:
-        await message.answer("⚠️ Введи корректную положительную сумму (например: 2500)")
+        await message.answer(
+            "⚠️ Введи корректную положительную сумму (например: 2500)\n"
+            "Или нажми «❌ Отмена».",
+            reply_markup=cancel_keyboard()
+        )
         return
 
     await state.update_data(amount=amount)
@@ -679,7 +717,10 @@ async def process_amount(message: Message, state: FSMContext):
         return
     
     await state.set_state(AddTransaction.waiting_for_category)
-    await message.answer("Выбери категорию:", reply_markup=categories_keyboard(cats))
+    await message.answer(
+        "Выбери категорию:\n(или нажми «❌ Отмена»)",
+        reply_markup=categories_keyboard(cats)
+    )
 
 
 @router.callback_query(AddTransaction.waiting_for_category, F.data.startswith("cat:"))
@@ -689,14 +730,21 @@ async def process_category(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AddTransaction.waiting_for_description)
     await callback.message.edit_text(
         f"Категория: <b>{category}</b>\n\n"
-        "Введи описание (или отправь «-» чтобы пропустить):",
+        "Введи описание (или отправь «-» чтобы пропустить).\n"
+        "Или нажми «❌ Отмена», чтобы выйти.",
         parse_mode="HTML"
     )
+    await callback.message.answer("Жду описание:", reply_markup=cancel_keyboard())
     await callback.answer()
 
 
 @router.message(AddTransaction.waiting_for_description)
 async def process_description(message: Message, state: FSMContext):
+    if message.text and message.text.strip().lower() in ("❌ отмена", "отмена"):
+        await state.clear()
+        await message.answer("❌ Действие отменено.", reply_markup=main_keyboard())
+        return
+
     description = message.text if message.text != "-" else ""
     data = await state.get_data()
     
@@ -1016,39 +1064,58 @@ async def show_remaining_cb(callback: CallbackQuery):
 @router.callback_query(F.data == "add_fixed")
 async def start_add_fixed(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AddFixed.waiting_for_name)
-    await callback.message.answer("Введи название платежа (например: Аренда, Интернет, Кредит):")
+    await callback.message.answer(
+        "Введи название платежа (например: Аренда, Интернет, Кредит):\n"
+        "Или «❌ Отмена» для выхода.",
+        reply_markup=cancel_keyboard()
+    )
     await callback.answer()
 
 
 @router.message(AddFixed.waiting_for_name)
 async def process_fixed_name(message: Message, state: FSMContext):
+    if message.text and message.text.strip().lower() in ("❌ отмена", "отмена"):
+        await state.clear()
+        await message.answer("❌ Действие отменено.", reply_markup=main_keyboard())
+        return
     await state.update_data(name=message.text.strip())
     await state.set_state(AddFixed.waiting_for_amount)
-    await message.answer("Введи сумму платежа:")
+    await message.answer("Введи сумму платежа:\nИли «❌ Отмена».", reply_markup=cancel_keyboard())
 
 
 @router.message(AddFixed.waiting_for_amount)
 async def process_fixed_amount(message: Message, state: FSMContext):
+    if message.text and message.text.strip().lower() in ("❌ отмена", "отмена"):
+        await state.clear()
+        await message.answer("❌ Действие отменено.", reply_markup=main_keyboard())
+        return
     try:
         amount = float(message.text.replace(",", ".").replace(" ", ""))
         if amount <= 0:
             raise ValueError
     except ValueError:
-        await message.answer("⚠️ Введи корректную сумму")
+        await message.answer("⚠️ Введи корректную сумму\nИли «❌ Отмена».", reply_markup=cancel_keyboard())
         return
     await state.update_data(amount=amount)
     await state.set_state(AddFixed.waiting_for_day)
-    await message.answer("Введи число месяца, до которого нужно оплатить (1–31):")
+    await message.answer(
+        "Введи число месяца, до которого нужно оплатить (1–31):\nИли «❌ Отмена».",
+        reply_markup=cancel_keyboard()
+    )
 
 
 @router.message(AddFixed.waiting_for_day)
 async def process_fixed_day(message: Message, state: FSMContext):
+    if message.text and message.text.strip().lower() in ("❌ отмена", "отмена"):
+        await state.clear()
+        await message.answer("❌ Действие отменено.", reply_markup=main_keyboard())
+        return
     try:
         day = int(message.text)
         if not 1 <= day <= 31:
             raise ValueError
     except ValueError:
-        await message.answer("⚠️ Введи число от 1 до 31")
+        await message.answer("⚠️ Введи число от 1 до 31\nИли «❌ Отмена».", reply_markup=cancel_keyboard())
         return
     
     data = await state.get_data()
